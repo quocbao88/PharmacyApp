@@ -225,7 +225,59 @@ await using (var context = Open())
     Check(row.RevenueAmount == 0 && row.CostAmount == 32, "Report includes refunds and retains damaged-goods cost");
     var summary = await new ReportService(new OrderRepository(context)).GetRevenueAndProfitReportAsync(BusinessDate.Today, BusinessDate.Today);
     Check(summary.TotalRevenue == 0 && summary.TotalCost == 32, "Dashboard summary subtracts refunds and retains damaged-goods cost");
-    await Reject<PharmacyValidationException>(() => service.GetReportAsync(new DateTime(2026, 7, 1), new DateTime(2026, 7, 31)), "Report refuses to invent pre-cutover history");
+    var oldDate = DateTime.SpecifyKind(BusinessDate.Today.AddDays(-10), DateTimeKind.Utc);
+    var oldOrder = new Pharmacy.Core.Entities.Order
+    {
+        Id = Guid.NewGuid(), OrderCode = "LEGACY-001", UserId = userId, CreatedAt = oldDate,
+        TotalAmount = 180, DiscountAmount = 60, PaymentMethod = "Cash", Status = "Completed"
+    };
+    oldOrder.Details.Add(new Pharmacy.Core.Entities.OrderDetail
+    {
+        Id = Guid.NewGuid(), ProductId = productId, BatchId = batchId,
+        Quantity = 2, ConversionValue = 10, UnitPrice = 120, CostPrice = 20, Subtotal = 240
+    });
+    context.Orders.Add(oldOrder);
+    await context.SaveChangesAsync();
+    var oldReport = await service.GetReportAsync(oldDate, oldDate);
+    var oldRow = oldReport.Items.Single();
+    Check(oldReport.HasLegacyPeriod && oldRow.SoldQuantity == 20 && oldRow.RevenueAmount == 180 && oldRow.CostAmount == 40,
+        "Historical report uses legacy order details and discounted revenue");
+    Check(oldRow.OpeningQuantity == null && oldRow.ReceivedQuantity == null && oldRow.ClosingQuantity == null && oldRow.ClosingValue == null,
+        "Historical report leaves missing stock values unknown");
+    var mixed = await service.GetReportAsync(oldDate, BusinessDate.Today);
+    var mixedRow = mixed.Items.Single();
+    Check(mixed.HasLegacyPeriod && mixedRow.SoldQuantity == 60 && mixedRow.RevenueAmount == 180 && mixedRow.ClosingQuantity == 42 && mixedRow.OpeningQuantity == null,
+        "Mixed-period report combines old sales and new journal without duplicating stock");
+    var sameDayOrder = new Pharmacy.Core.Entities.Order
+    {
+        Id = Guid.NewGuid(),
+        OrderCode = "LEGACY-SAME-DAY",
+        UserId = userId,
+        CreatedAt = report.CoverageStart!.Value.AddTicks(-1),
+        TotalAmount = 12,
+        PaymentMethod = "Cash"
+    };
+    sameDayOrder.Details.Add(new Pharmacy.Core.Entities.OrderDetail
+    {
+        Id = Guid.NewGuid(),
+        ProductId = productId,
+        BatchId = batchId,
+        Quantity = 1,
+        ConversionValue = 1,
+        UnitPrice = 12,
+        CostPrice = 2,
+        Subtotal = 12
+    });
+    context.Orders.Add(sameDayOrder);
+    await context.SaveChangesAsync();
+    var sameDay = await service.GetReportAsync(BusinessDate.Today, BusinessDate.Today);
+    Check(sameDay.HasLegacyPeriod && sameDay.Items.Single().SoldQuantity == 41 && sameDay.Items.Single().ClosingQuantity == 42,
+        "Cutover-day report includes earlier legacy sales exactly once");
+    sameDayOrder.Status = "Cancelled";
+    await context.SaveChangesAsync();
+    var cancelledLegacy = await service.GetReportAsync(BusinessDate.Today, BusinessDate.Today);
+    Check(!cancelledLegacy.HasLegacyPeriod && cancelledLegacy.Items.Single().SoldQuantity == 40,
+        "Legacy cancellations without a cancellation timestamp stay excluded");
     Check((await service.GetHistoryAsync(batchId)).Count >= 7, "Lot history includes every stock and return event");
     Check(await context.Orders.Select(x => x.OrderCode).Distinct().CountAsync() == await context.Orders.CountAsync(), "Concurrent invoices have unique codes");
 }

@@ -4,6 +4,7 @@ using Pharmacy.Core.Entities;
 using Pharmacy.Core.Exceptions;
 using Pharmacy.Core.Interfaces;
 using Pharmacy.Infrastructure.Data;
+using Pharmacy.Core.Rules;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -164,16 +165,13 @@ namespace Pharmacy.Infrastructure.Services
             var from = BusinessDate.Start(start);
             var until = BusinessDate.Start(end.AddDays(1));
             var coverage = await _context.StockMovements.MinAsync(x => (DateTime?)x.CreatedAt);
-            if (coverage.HasValue && from < BusinessDate.Start(coverage.Value.AddHours(7)))
-            {
-                throw new PharmacyValidationException($"Sổ kho chỉ có dữ liệu từ {coverage.Value.AddHours(7):dd/MM/yyyy}. Không suy đoán tồn kho của kỳ trước.");
-            }
+            var hasLegacyPeriod = coverage.HasValue && from < BusinessDate.Start(coverage.Value.AddHours(7));
             var movements = await _context.StockMovements.AsNoTracking()
                 .Include(x => x.Batch).ThenInclude(x => x!.Product)
                 .Where(x => x.CreatedAt < until)
                 .OrderBy(x => x.CreatedAt).ThenBy(x => x.Id)
                 .ToListAsync();
-            var result = new StockReportDto { CoverageStart = coverage };
+            var result = new StockReportDto { CoverageStart = coverage, HasLegacyPeriod = hasLegacyPeriod };
             foreach (var group in movements.GroupBy(x => x.BatchId))
             {
                 var batch = group.First().Batch!;
@@ -190,17 +188,70 @@ namespace Pharmacy.Infrastructure.Services
                     ExpirationDate = batch.ExpirationDate,
                     ImportPrice = batch.UnitCost,
                     SellingPrice = product.SellingPrice,
-                    OpeningQuantity = before.Sum(x => x.Quantity),
-                    ReceivedQuantity = period.Where(x => x.Type == "Receipt").Sum(x => x.Quantity),
+                    OpeningQuantity = hasLegacyPeriod ? null : before.Sum(x => x.Quantity),
+                    ReceivedQuantity = hasLegacyPeriod ? null : period.Where(x => x.Type == "Receipt").Sum(x => x.Quantity),
                     SoldQuantity = -period.Where(x => x.Type == "Sale").Sum(x => x.Quantity),
                     ReturnedQuantity = period.Where(x => x.Type == "Return" || x.Type == "Cancellation").Sum(x => x.Quantity),
                     AdjustedQuantity = period.Where(x => x.Type == "Adjustment").Sum(x => x.Quantity),
                     ClosingQuantity = group.Sum(x => x.Quantity),
-                    ReceiptAmount = period.Where(x => x.Type == "Receipt").Sum(x => x.StockValue),
+                    ReceiptAmount = hasLegacyPeriod ? null : period.Where(x => x.Type == "Receipt").Sum(x => x.StockValue),
                     CostAmount = period.Sum(x => x.CostAmount),
                     RevenueAmount = period.Sum(x => x.RevenueAmount),
                     ClosingValue = group.Sum(x => x.StockValue)
                 });
+            }
+
+            if (coverage.HasValue && from < coverage.Value)
+            {
+                // Old sales have no journal entry; cancelled legacy orders have no reliable cancellation time.
+                var legacyOrders = await _context.Orders.AsNoTracking()
+                    .Include(x => x.Details).ThenInclude(x => x.Batch).ThenInclude(x => x!.Product)
+                    .Where(x => x.CreatedAt >= from && x.CreatedAt < until && x.CreatedAt < coverage.Value
+                        && (x.Status != "Cancelled" || x.CancelledAt >= coverage.Value))
+                    .ToListAsync();
+                if (legacyOrders.Count > 0)
+                {
+                    result.HasLegacyPeriod = true;
+                    foreach (var item in result.Items)
+                    {
+                        item.OpeningQuantity = null;
+                        item.ReceivedQuantity = null;
+                        item.ReceiptAmount = null;
+                    }
+                }
+                var rows = result.Items.ToDictionary(x => x.BatchId);
+                foreach (var order in legacyOrders)
+                {
+                    foreach (var detail in order.Details)
+                    {
+                        if (!rows.TryGetValue(detail.BatchId, out var row))
+                        {
+                            var batch = detail.Batch!;
+                            var product = batch.Product!;
+                            row = new StockReportItemDto
+                            {
+                                ProductId = product.Id,
+                                BatchId = batch.Id,
+                                Name = product.Name,
+                                Unit = product.Unit,
+                                BatchNumber = batch.BatchNumber,
+                                ExpirationDate = batch.ExpirationDate,
+                                ImportPrice = batch.UnitCost,
+                                SellingPrice = product.SellingPrice,
+                                OpeningQuantity = null,
+                                ReceivedQuantity = null,
+                                ClosingQuantity = null,
+                                ReceiptAmount = null,
+                                ClosingValue = null
+                            };
+                            rows.Add(batch.Id, row);
+                            result.Items.Add(row);
+                        }
+                        row.SoldQuantity += detail.Quantity * detail.ConversionValue;
+                        row.CostAmount += detail.Quantity * detail.CostPrice;
+                        row.RevenueAmount += OrderAmounts.NetLine(order, detail);
+                    }
+                }
             }
             result.Items = result.Items.OrderBy(x => x.Name).ThenBy(x => x.ExpirationDate).ToList();
             return result;

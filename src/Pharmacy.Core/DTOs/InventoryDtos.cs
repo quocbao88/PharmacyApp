@@ -14,6 +14,7 @@ namespace Pharmacy.Core.DTOs
     public class StockReportDto
     {
         public DateTime? CoverageStart { get; set; }
+        public bool HasLegacyPeriod { get; set; }
         public List<StockReportItemDto> Items { get; set; } = new();
     }
 
@@ -27,16 +28,16 @@ namespace Pharmacy.Core.DTOs
         public DateTime ExpirationDate { get; set; }
         public decimal ImportPrice { get; set; }
         public decimal SellingPrice { get; set; }
-        public int OpeningQuantity { get; set; }
-        public int ReceivedQuantity { get; set; }
+        public int? OpeningQuantity { get; set; }
+        public int? ReceivedQuantity { get; set; }
         public int SoldQuantity { get; set; }
         public int ReturnedQuantity { get; set; }
         public int AdjustedQuantity { get; set; }
-        public int ClosingQuantity { get; set; }
-        public decimal ReceiptAmount { get; set; }
+        public int? ClosingQuantity { get; set; }
+        public decimal? ReceiptAmount { get; set; }
         public decimal CostAmount { get; set; }
         public decimal RevenueAmount { get; set; }
-        public decimal ClosingValue { get; set; }
+        public decimal? ClosingValue { get; set; }
     }
 
     public class StockMovementDto
