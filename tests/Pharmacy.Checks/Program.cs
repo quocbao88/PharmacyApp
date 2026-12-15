@@ -281,6 +281,68 @@ await using (var context = Open())
     Check((await service.GetHistoryAsync(batchId)).Count >= 7, "Lot history includes every stock and return event");
     Check(await context.Orders.Select(x => x.OrderCode).Distinct().CountAsync() == await context.Orders.CountAsync(), "Concurrent invoices have unique codes");
 }
+// A number correction preserves lot identity, stock, cost and all existing journal links.
+await using (var context = Open())
+{
+    var before = await context.ProductBatches.AsNoTracking().SingleAsync(x => x.Id == batchId);
+    var movements = await context.StockMovements.CountAsync();
+    var details = await context.OrderDetails.CountAsync(x => x.BatchId == batchId);
+    var corrected = await new InventoryService(context).RenameBatchAsync(batchId, new RenameBatchRequest
+    {
+        BatchNumber = " 000123 ",
+        ExpectedBatchNumber = "LEGACY"
+    }, userId);
+    var after = await context.ProductBatches.AsNoTracking().SingleAsync(x => x.Id == batchId);
+    Check(corrected.Id == batchId && after.BatchNumber == "000123", "Lot correction trims the number and preserves its ID");
+    Check(after.ProductId == before.ProductId && after.CurrentQuantity == before.CurrentQuantity &&
+        after.UnitCost == before.UnitCost && after.ExpirationDate == before.ExpirationDate && after.CreatedAt == before.CreatedAt,
+        "Lot correction preserves stock, expiry, cost, product and creation date");
+    Check(await context.StockMovements.CountAsync() == movements &&
+        await context.OrderDetails.CountAsync(x => x.BatchId == batchId) == details,
+        "Lot correction leaves stock movements and order links unchanged");
+    var audit = await context.ProductAuditLogs.SingleAsync(x => x.Action == "Sửa số lô");
+    Check(audit.ProductId == productId && audit.ChangedBy == "Test" && audit.ChangedAt != default &&
+        audit.Details!.Contains("'LEGACY' -> '000123'") && audit.Details.Contains(batchId.ToString()) && audit.Details.Contains(userId.ToString()),
+        "Lot correction records old and new numbers, actor, time and lot ID");
+}
+await using (var context = Open())
+{
+    var service = new InventoryService(context);
+    foreach (var number in new[] { "", "   ", new string('x', 101), "000123" })
+    {
+        await Reject<PharmacyValidationException>(() => service.RenameBatchAsync(batchId, new RenameBatchRequest
+        {
+            BatchNumber = number,
+            ExpectedBatchNumber = "000123"
+        }, userId), "Invalid or unchanged lot number is rejected");
+    }
+    await Reject<PharmacyValidationException>(() => service.RenameBatchAsync(batchId, new RenameBatchRequest
+    {
+        BatchNumber = "STALE",
+        ExpectedBatchNumber = "LEGACY"
+    }, userId), "Stale lot number cannot overwrite a correction");
+    await Reject<PharmacyValidationException>(() => service.RenameBatchAsync(Guid.NewGuid(), new RenameBatchRequest
+    {
+        BatchNumber = "MISSING",
+        ExpectedBatchNumber = "LEGACY"
+    }, userId), "Missing lot is rejected");
+
+    await service.ReceiveAsync(productId, new CreateBatchRequest
+    {
+        BatchNumber = "DUPLICATE",
+        ExpirationDate = expiry,
+        Quantity = 1
+    }, userId);
+    await Reject<PharmacyValidationException>(() => service.RenameBatchAsync(batchId, new RenameBatchRequest
+    {
+        BatchNumber = "DUPLICATE",
+        ExpectedBatchNumber = "000123"
+    }, userId), "Correction cannot duplicate the same product, lot number and expiry");
+    Check(await context.ProductAuditLogs.CountAsync(x => x.Action == "Sửa số lô") == 1 &&
+        await context.ProductBatches.Where(x => x.Id == batchId).Select(x => x.BatchNumber).SingleAsync() == "000123",
+        "Rejected corrections leave the lot number and audit unchanged");
+}
+
 // Export and restore only into another newly-created database on the loopback test cluster.
 var pgBin = Environment.GetEnvironmentVariable("PHARMACY_TEST_PG_BIN") ?? "C:/Program Files/PostgreSQL/18/bin";
 var backupConfiguration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>

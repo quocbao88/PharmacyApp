@@ -18,7 +18,9 @@ COPY . .
 
 # Publish the .NET App in Release mode
 WORKDIR "/src/src/Pharmacy.Api"
-RUN dotnet publish "Pharmacy.Api.csproj" -c Release -o /app/publish /p:UseAppHost=false
+RUN dotnet publish "Pharmacy.Api.csproj" -c Release -o /app/publish /p:UseAppHost=false /p:DebugType=None /p:DebugSymbols=false \
+    && find /app/publish -type f -iname '*.pdb' -delete \
+    && test -z "$(find /app/publish -type f -iname '*.pdb' -print -quit)"
 
 # Stage 2: Final runtime environment
 FROM mcr.microsoft.com/dotnet/aspnet:6.0-jammy AS final

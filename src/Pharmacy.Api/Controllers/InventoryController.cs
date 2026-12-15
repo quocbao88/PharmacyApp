@@ -37,6 +37,13 @@ namespace Pharmacy.Api.Controllers
             return Ok(await _inventory.AdjustAsync(id, request, GetUserId()));
         }
 
+        [Authorize(Roles = "Admin")]
+        [HttpPatch("batches/{id}/number")]
+        public async Task<IActionResult> RenameBatch(Guid id, RenameBatchRequest request)
+        {
+            return Ok(await _inventory.RenameBatchAsync(id, request, GetUserId()));
+        }
+
         private Guid GetUserId()
         {
             if (!Guid.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out var id))

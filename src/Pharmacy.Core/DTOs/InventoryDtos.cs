@@ -2,6 +2,14 @@ using System.ComponentModel.DataAnnotations;
 
 namespace Pharmacy.Core.DTOs
 {
+    public class RenameBatchRequest
+    {
+        [Required, MaxLength(100)]
+        public required string BatchNumber { get; set; }
+        [Required, MaxLength(100)]
+        public required string ExpectedBatchNumber { get; set; }
+    }
+
     public class StockAdjustmentRequest
     {
         [Range(0, int.MaxValue)]

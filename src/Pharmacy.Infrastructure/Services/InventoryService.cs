@@ -143,6 +143,71 @@ namespace Pharmacy.Infrastructure.Services
             return MapBatch(batch);
         }
 
+        public async Task<BatchDto> RenameBatchAsync(Guid batchId, RenameBatchRequest request, Guid userId)
+        {
+            // Validate the dedicated request before touching persisted lot data.
+            if (string.IsNullOrWhiteSpace(request.BatchNumber) || request.BatchNumber.Length > 100 ||
+                string.IsNullOrWhiteSpace(request.ExpectedBatchNumber) || request.ExpectedBatchNumber.Length > 100)
+            {
+                throw new PharmacyValidationException("Số lô không được trống và tối đa 100 ký tự.");
+            }
+
+            var number = request.BatchNumber.Trim();
+            using var transaction = await _context.Database.BeginTransactionAsync();
+            var productId = await _context.ProductBatches.AsNoTracking()
+                .Where(x => x.Id == batchId)
+                .Select(x => (Guid?)x.ProductId)
+                .SingleOrDefaultAsync();
+            if (!productId.HasValue)
+            {
+                throw new PharmacyValidationException("Không tìm thấy lô hàng.");
+            }
+
+            // Use the receipt lock first so receiving and renaming cannot create duplicate lots.
+            await _context.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock({120501}, {productId.Value.GetHashCode()})");
+            await _context.Database.ExecuteSqlInterpolatedAsync($"SELECT id FROM product_batches WHERE id = {batchId} FOR UPDATE");
+            var batch = await _context.ProductBatches.Include(x => x.Product).SingleAsync(x => x.Id == batchId);
+            if (!string.Equals(batch.BatchNumber, request.ExpectedBatchNumber, StringComparison.Ordinal))
+            {
+                throw new PharmacyValidationException("Số lô đã thay đổi. Hãy tải lại danh sách lô trước khi sửa.");
+            }
+            if (string.Equals(batch.BatchNumber, number, StringComparison.Ordinal))
+            {
+                throw new PharmacyValidationException("Số lô không thay đổi.");
+            }
+            if (await _context.ProductBatches.AsNoTracking().AnyAsync(x =>
+                x.Id != batchId && x.ProductId == batch.ProductId &&
+                x.BatchNumber == number && x.ExpirationDate.Date == batch.ExpirationDate.Date))
+            {
+                throw new PharmacyValidationException("Số lô và hạn sử dụng đã tồn tại cho thuốc này. Không thể gộp lô bằng cách sửa số lô.");
+            }
+
+            var actor = await _context.Users.AsNoTracking()
+                .Where(x => x.Id == userId)
+                .Select(x => x.FullName)
+                .SingleOrDefaultAsync();
+            if (actor == null)
+            {
+                throw new UnauthorizedAccessException();
+            }
+
+            // Save the correction and its audit together; stock and financial fields stay untouched.
+            _context.ProductAuditLogs.Add(new ProductAuditLog
+            {
+                Id = Guid.NewGuid(),
+                ProductId = batch.ProductId,
+                ProductName = batch.Product!.Name,
+                Action = "Sửa số lô",
+                ChangedBy = actor,
+                ChangedAt = DateTime.UtcNow,
+                Details = $"Số lô: '{batch.BatchNumber}' -> '{number}'. Hạn sử dụng: {batch.ExpirationDate:dd/MM/yyyy}. Mã lô: {batch.Id}. Người sửa: {userId}."
+            });
+            batch.BatchNumber = number;
+            await _context.SaveChangesAsync();
+            await transaction.CommitAsync();
+            return MapBatch(batch);
+        }
+
         public async Task<List<StockMovementDto>> GetHistoryAsync(Guid batchId)
         {
             return await _context.StockMovements.AsNoTracking()
